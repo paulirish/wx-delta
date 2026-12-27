@@ -1,13 +1,18 @@
-import { renderStackedRibbonReadout, renderStackedRibbonSvg } from './meteogram.ts';
+import {
+  getRibbonGeometry,
+  renderStackedRibbonReadout,
+  renderStackedRibbonSvg,
+} from './meteogram.ts';
 import {
   PRESET_LOCATIONS,
   buildComparisonSummary,
   buildFallbackWeather,
   computeFeelsLikeBreakdown,
-  decodeWeatherCode,
   fetchWeather,
   formatCardinal,
   formatClockTime,
+  formatDaylightDelta,
+  formatDaylightDuration,
   formatHourLabel,
   formatPrecip,
   formatPressure,
@@ -20,12 +25,17 @@ import {
   getUvCategory,
   searchLocations,
   type GeoLocation,
+  type HourlyPoint,
   type UnitSystem,
   type WeatherData,
 } from './weather.ts';
 
+type ThemeMode = 'auto' | 'light' | 'dark';
+
 interface AppState {
   unit: UnitSystem;
+  theme: ThemeMode;
+  compact: boolean;
   savedLocations: GeoLocation[];
   activeLocation: GeoLocation;
   data: WeatherData | null;
@@ -38,9 +48,14 @@ interface AppState {
   searchActiveIdx: number;
 }
 
-const STORAGE_UNIT_KEY = 'yest-today:unit';
-const STORAGE_LOCATIONS_KEY = 'yest-today:locations';
-const STORAGE_ACTIVE_KEY = 'yest-today:active';
+const STORAGE_UNIT_KEY = 'wx-delta:unit';
+const STORAGE_THEME_KEY = 'wx-delta:theme';
+const STORAGE_LOCATIONS_KEY = 'wx-delta:locations';
+const STORAGE_ACTIVE_KEY = 'wx-delta:active';
+
+function isCompactViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < 580;
+}
 
 function loadUnit(): UnitSystem {
   try {
@@ -50,6 +65,25 @@ function loadUnit(): UnitSystem {
     // Ignore storage errors
   }
   return 'imperial';
+}
+
+function loadTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(STORAGE_THEME_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'auto') return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'auto';
+}
+
+function applyTheme(theme: ThemeMode): void {
+  const root = document.documentElement;
+  if (theme === 'auto') {
+    root.removeAttribute('data-theme');
+  } else {
+    root.setAttribute('data-theme', theme);
+  }
 }
 
 function loadSavedLocations(): GeoLocation[] {
@@ -83,6 +117,7 @@ function loadActiveLocation(saved: GeoLocation[]): GeoLocation {
 function saveState(state: AppState): void {
   try {
     localStorage.setItem(STORAGE_UNIT_KEY, state.unit);
+    localStorage.setItem(STORAGE_THEME_KEY, state.theme);
     localStorage.setItem(STORAGE_LOCATIONS_KEY, JSON.stringify(state.savedLocations));
     localStorage.setItem(STORAGE_ACTIVE_KEY, JSON.stringify(state.activeLocation));
   } catch {
@@ -98,15 +133,37 @@ function escapeHtml(text: string): string {
     .replaceAll('"', '&quot;');
 }
 
-function deltaTone(val: number, threshold = 0.4): 'warm' | 'cool' | 'flat' {
+function deltaTone(val: number, threshold = 1.0): 'warm' | 'cool' | 'flat' {
   if (val >= threshold) return 'warm';
   if (val <= -threshold) return 'cool';
   return 'flat';
 }
 
+function fmtShortHr(h: number): string {
+  const hr = ((h % 24) + 24) % 24;
+  if (hr === 0) return '12a';
+  if (hr === 12) return '12p';
+  return hr < 12 ? `${hr}a` : `${hr - 12}p`;
+}
+
+function describeRainWindow(hourly: HourlyPoint[]): string {
+  const wetHours = hourly.filter((p) => p.precipMm >= 0.1).map((p) => p.hour);
+  if (wetHours.length === 0) return 'Dry all day';
+  const first = wetHours[0];
+  const last = wetHours[wetHours.length - 1];
+  if (first === undefined || last === undefined) return 'Dry all day';
+  if (first === last) return `Rain around ${fmtShortHr(first)}`;
+  return `Rain ${fmtShortHr(first)}–${fmtShortHr(last + 1)}`;
+}
+
 const initialSaved = loadSavedLocations();
+const initialTheme = loadTheme();
+applyTheme(initialTheme);
+
 const state: AppState = {
   unit: loadUnit(),
+  theme: initialTheme,
+  compact: isCompactViewport(),
   savedLocations: initialSaved,
   activeLocation: loadActiveLocation(initialSaved),
   data: null,
@@ -157,30 +214,60 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
 
   const tComfort = getDewPointComfort(t.dewPointC);
   const yComfort = getDewPointComfort(y.dewPointC);
+  const rainWindow = describeRainWindow(data.todayHourly);
 
-  const rows = [
-    {
-      label: `Temperature (${formatHourLabel(idx)})`,
-      yest: formatTemp(y.temperatureC, unit),
-      today: formatTemp(t.temperatureC, unit),
-      delta: formatTempDelta(tempDeltaC, unit, 1),
-      tone: deltaTone(tempDeltaC, 0.3),
-      context: `Feels ${formatTemp(t.apparentTempC, unit)} vs ${formatTemp(y.apparentTempC, unit)} (${formatTempDelta(feelsDeltaC, unit, 0)})`,
-    },
+  // Daily summary & non-ribbon metrics (no triple repetition of current-hour ribbon stats)
+  const dailyRows = [
     {
       label: 'Daily High / Low',
       yest: `${formatTemp(yDaily.tempMaxC, unit)} / ${formatTemp(yDaily.tempMinC, unit)}`,
       today: `${formatTemp(tDaily.tempMaxC, unit)} / ${formatTemp(tDaily.tempMinC, unit)}`,
       delta: `${formatTempDelta(highDeltaC, unit, 0)} / ${formatTempDelta(lowDeltaC, unit, 0)}`,
-      tone: deltaTone(highDeltaC, 0.5),
-      context: decodeWeatherCode(tDaily.weatherCode).label,
+      tone: deltaTone(highDeltaC, 1.0),
+      context: rainWindow,
+    },
+    {
+      label: '24h Precipitation',
+      yest: formatPrecip(yDaily.precipSumMm, unit),
+      today: formatPrecip(tDaily.precipSumMm, unit),
+      delta: `${precipDeltaMm > 0.1 ? '+' : precipDeltaMm < -0.1 ? '−' : ''}${formatPrecip(Math.abs(precipDeltaMm), unit)}`,
+      tone: deltaTone(precipDeltaMm, 0.5),
+      context: tDaily.precipSumMm > 0 ? rainWindow : 'No measurable precip',
+    },
+    {
+      label: `Surface Pressure (${formatHourLabel(idx)})`,
+      yest: formatPressure(y.pressureHpa, unit),
+      today: formatPressure(t.pressureHpa, unit),
+      delta: formatPressureDelta(pressDeltaHpa, unit),
+      tone: deltaTone(pressDeltaHpa, 2.5),
+      context: pressDeltaHpa >= 2 ? 'Rising barometer' : pressDeltaHpa <= -2 ? 'Falling barometer' : 'Steady barometer',
+    },
+    {
+      label: 'Peak UV Index',
+      yest: yDaily.uvMax.toFixed(1),
+      today: `${tDaily.uvMax.toFixed(1)} (${getUvCategory(tDaily.uvMax)})`,
+      delta: `${tDaily.uvMax - yDaily.uvMax >= 0.1 ? '+' : tDaily.uvMax - yDaily.uvMax <= -0.1 ? '−' : ''}${Math.abs(tDaily.uvMax - yDaily.uvMax).toFixed(1)}`,
+      tone: deltaTone(tDaily.uvMax - yDaily.uvMax, 1.5),
+      context: `Daylight ${formatDaylightDuration(tDaily.daylightSec)} (${formatDaylightDelta(data.comparison.daylightDeltaSec)})`,
+    },
+  ];
+
+  // Full scrubbed-hour comparison inside a disclosure for deeper inspection
+  const hourlyRows = [
+    {
+      label: `Air Temperature`,
+      yest: formatTemp(y.temperatureC, unit),
+      today: formatTemp(t.temperatureC, unit),
+      delta: formatTempDelta(tempDeltaC, unit, 1),
+      tone: deltaTone(tempDeltaC, 1.0),
+      context: `Feels ${formatTemp(t.apparentTempC, unit)} vs ${formatTemp(y.apparentTempC, unit)} (${formatTempDelta(feelsDeltaC, unit, 0)})`,
     },
     {
       label: 'Dew Point (Comfort)',
       yest: `${formatTemp(y.dewPointC, unit)} ${yComfort.label}`,
       today: `${formatTemp(t.dewPointC, unit)} ${tComfort.label}`,
       delta: formatTempDelta(dewDeltaC, unit, 0),
-      tone: deltaTone(dewDeltaC, 0.5),
+      tone: deltaTone(dewDeltaC, 1.0),
       context: tComfort.rangeDescription,
     },
     {
@@ -188,7 +275,7 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
       yest: `${formatSpeed(y.windSpeedKmh, unit)} ${formatCardinal(y.windDirectionDeg)}`,
       today: `${formatSpeed(t.windSpeedKmh, unit)} ${formatCardinal(t.windDirectionDeg)}`,
       delta: formatSpeedDelta(windDeltaKmh, unit),
-      tone: deltaTone(windDeltaKmh, 2),
+      tone: deltaTone(windDeltaKmh, 4),
       context: `Gusts to ${formatSpeed(t.windGustsKmh, unit)}`,
     },
     {
@@ -196,28 +283,26 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
       yest: `${Math.round(y.cloudCover)}%`,
       today: `${Math.round(t.cloudCover)}%`,
       delta: `${cloudDelta > 0.5 ? '+' : cloudDelta < -0.5 ? '−' : ''}${Math.round(Math.abs(cloudDelta))}%`,
-      tone: deltaTone(cloudDelta, 5),
+      tone: deltaTone(cloudDelta, 15),
       context: cloudDelta <= -15 ? 'Clearer sky' : cloudDelta >= 15 ? 'Cloudier sky' : 'Similar sky cover',
-    },
-    {
-      label: 'Surface Pressure',
-      yest: formatPressure(y.pressureHpa, unit),
-      today: formatPressure(t.pressureHpa, unit),
-      delta: formatPressureDelta(pressDeltaHpa, unit),
-      tone: deltaTone(pressDeltaHpa, 1.5),
-      context: pressDeltaHpa >= 2 ? 'Rising pressure' : pressDeltaHpa <= -2 ? 'Falling pressure' : 'Steady barometer',
-    },
-    {
-      label: '24h Precipitation',
-      yest: formatPrecip(yDaily.precipSumMm, unit),
-      today: formatPrecip(tDaily.precipSumMm, unit),
-      delta: `${precipDeltaMm > 0.1 ? '+' : precipDeltaMm < -0.1 ? '−' : ''}${formatPrecip(Math.abs(precipDeltaMm), unit)}`,
-      tone: deltaTone(precipDeltaMm, 0.2),
-      context: `Peak UV ${tDaily.uvMax.toFixed(1)} (${getUvCategory(tDaily.uvMax)})`,
     },
   ];
 
   const breakdown = computeFeelsLikeBreakdown(t, idx >= 6 && idx <= 19);
+
+  const renderRows = (rows: typeof dailyRows): string =>
+    rows
+      .map(
+        (r) => `
+      <tr>
+        <td>${escapeHtml(r.label)}</td>
+        <td class="num muted">${escapeHtml(r.yest)}</td>
+        <td class="num"><strong>${escapeHtml(r.today)}</strong></td>
+        <td class="num delta-col delta--${r.tone}">${escapeHtml(r.delta)}</td>
+        <td class="muted ledger-context-col">${escapeHtml(r.context)}</td>
+      </tr>`,
+      )
+      .join('');
 
   return `
     <div class="lower-grid">
@@ -227,11 +312,11 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
           <div class="feels-equation">
             <span class="feels-chip">Air <strong>${formatTemp(breakdown.airTempC, unit, 1)}</strong></span>
             <span>+</span>
-            <span class="feels-chip">Wind <strong class="delta--${deltaTone(breakdown.windEffectC, 0.2)}">${formatTempDelta(breakdown.windEffectC, unit, 1)}</strong></span>
+            <span class="feels-chip">Wind <strong class="delta--${deltaTone(breakdown.windEffectC, 0.5)}">${formatTempDelta(breakdown.windEffectC, unit, 1)}</strong></span>
             <span>+</span>
-            <span class="feels-chip">Humidity <strong class="delta--${deltaTone(breakdown.humidityEffectC, 0.2)}">${formatTempDelta(breakdown.humidityEffectC, unit, 1)}</strong></span>
+            <span class="feels-chip">Humidity <strong class="delta--${deltaTone(breakdown.humidityEffectC, 0.5)}">${formatTempDelta(breakdown.humidityEffectC, unit, 1)}</strong></span>
             <span>+</span>
-            <span class="feels-chip">Sun/Rad <strong class="delta--${deltaTone(breakdown.radiativeEffectC, 0.2)}">${formatTempDelta(breakdown.radiativeEffectC, unit, 1)}</strong></span>
+            <span class="feels-chip">Sun/Rad <strong class="delta--${deltaTone(breakdown.radiativeEffectC, 0.5)}">${formatTempDelta(breakdown.radiativeEffectC, unit, 1)}</strong></span>
             <span>=</span>
             <strong>Feels ${formatTemp(breakdown.feelsLikeC, unit, 1)}</strong>
           </div>
@@ -239,10 +324,10 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
       </section>
 
       <section aria-labelledby="ledger-heading">
-        <h2 id="ledger-heading" class="section-kicker">Quantitative Comparison Ledger</h2>
+        <h2 id="ledger-heading" class="section-kicker">Daily Summary vs. Yesterday</h2>
         <div class="ledger-wrap">
           <table class="ledger-table">
-            <caption class="visually-hidden">Today versus yesterday weather metrics comparison</caption>
+            <caption class="visually-hidden">Daily summary comparing today versus yesterday</caption>
             <thead>
               <tr>
                 <th scope="col">Metric</th>
@@ -253,22 +338,32 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
               </tr>
             </thead>
             <tbody>
-              ${rows
-                .map(
-                  (r) => `
-                <tr>
-                  <td>${escapeHtml(r.label)}</td>
-                  <td class="num muted">${escapeHtml(r.yest)}</td>
-                  <td class="num"><strong>${escapeHtml(r.today)}</strong></td>
-                  <td class="num delta-col delta--${r.tone}">${escapeHtml(r.delta)}</td>
-                  <td class="muted ledger-context-col">${escapeHtml(r.context)}</td>
-                </tr>`,
-                )
-                .join('')}
+              ${renderRows(dailyRows)}
             </tbody>
           </table>
         </div>
       </section>
+
+      <details class="hourly-disclosure">
+        <summary>Hourly Comparison Table (${formatHourLabel(idx)})</summary>
+        <div class="ledger-wrap">
+          <table class="ledger-table">
+            <caption class="visually-hidden">Detailed hourly comparison at ${formatHourLabel(idx)}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Metric</th>
+                <th scope="col" class="num">Yesterday</th>
+                <th scope="col" class="num">Today</th>
+                <th scope="col" class="num">Delta</th>
+                <th scope="col" class="ledger-context-col">Context</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${renderRows(hourlyRows)}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </div>
   `;
 }
@@ -322,12 +417,12 @@ function renderMainSheet(): string {
       <div class="location-header">
         <div class="location-title-group">
           <h1 id="main-forecast" class="location-name" tabindex="-1">${escapeHtml(data.location.name)}</h1>
-          <span class="location-meta">${escapeHtml(subtitle)} · ${formatClockTime(data.currentTime)} · ${escapeHtml(data.timezone)}</span>
+          <span class="location-meta">${escapeHtml(subtitle)} · ${formatClockTime(data.currentTime)}</span>
         </div>
-        <div style="display:flex;align-items:center;gap:0.5rem;">
-          ${data.source === 'fallback' ? `<span class="location-meta">offline sample</span>` : ''}
+        <div class="location-actions">
+          ${data.source === 'fallback' ? `<span class="location-meta">sample</span>` : ''}
           <button type="button" class="pin-btn" data-action="toggle-pin" aria-pressed="${pinned}">
-            ${pinned ? 'Pinned ✓' : '+ Pin city'}
+            ${pinned ? 'Pinned ✓' : '+ Pin'}
           </button>
         </div>
       </div>
@@ -336,7 +431,7 @@ function renderMainSheet(): string {
         <div class="hero-now">
           <span class="hero-temp tabular">${formatTemp(data.current.temperatureC, unit)}</span>
           <div class="hero-delta-stack">
-            <span class="hero-delta delta--${deltaTone(nowDeltaC, 0.3)} tabular">
+            <span class="hero-delta delta--${deltaTone(nowDeltaC, 1.0)} tabular">
               ${formatTempDelta(nowDeltaC, unit, 1)} vs. yesterday
             </span>
             <span class="hero-sub tabular">
@@ -352,30 +447,30 @@ function renderMainSheet(): string {
           ${renderStackedRibbonReadout(data, state.scrubHour, unit)}
         </div>
 
-        <div class="ribbon-scroll">
-          <div
-            id="ribbon-stage"
-            class="ribbon-stage"
-            tabindex="0"
-            role="slider"
-            aria-label="Scrub 24-hour timeline"
-            aria-valuemin="0"
-            aria-valuemax="23"
-            aria-valuenow="${state.scrubHour}"
-            aria-valuetext="${escapeHtml(ariaValueText)}"
-          >
-            ${renderStackedRibbonSvg(data, state.scrubHour, unit)}
-          </div>
+        <div
+          id="ribbon-stage"
+          class="ribbon-stage"
+          tabindex="0"
+          role="slider"
+          aria-label="Scrub 24-hour timeline"
+          aria-valuemin="0"
+          aria-valuemax="23"
+          aria-valuenow="${state.scrubHour}"
+          aria-valuetext="${escapeHtml(ariaValueText)}"
+        >
+          ${renderStackedRibbonSvg(data, state.scrubHour, unit, state.compact)}
         </div>
 
         <div class="ribbon-legend">
           <div class="legend-items">
             <span class="legend-swatch"><span class="swatch-line"></span>Today</span>
             <span class="legend-swatch"><span class="swatch-dashed"></span>Yesterday</span>
-            <span class="legend-swatch"><span class="swatch-warm"></span>Warmer than yest</span>
-            <span class="legend-swatch"><span class="swatch-cool"></span>Cooler than yest</span>
+            <span class="legend-swatch"><span class="swatch-warm"></span>Warmer</span>
+            <span class="legend-swatch"><span class="swatch-cool"></span>Cooler</span>
+            <span class="legend-swatch"><span class="swatch-cloud"></span>Clouds</span>
+            <span class="legend-swatch"><span class="swatch-rain"></span>Rain</span>
           </div>
-          <span class="muted">Hover, drag, or use ← / → keys to scrub hours</span>
+          <span class="muted">Drag or ← / → to scrub · ↑ wind blows toward</span>
         </div>
       </section>
 
@@ -431,7 +526,7 @@ function renderScrubOnly(): void {
     readoutSlot.innerHTML = renderStackedRibbonReadout(state.data, state.scrubHour, state.unit);
   }
   if (stage) {
-    stage.innerHTML = renderStackedRibbonSvg(state.data, state.scrubHour, state.unit);
+    stage.innerHTML = renderStackedRibbonSvg(state.data, state.scrubHour, state.unit, state.compact);
     stage.setAttribute('aria-valuenow', String(state.scrubHour));
     const t = state.data.todayHourly[state.scrubHour] ?? state.data.current;
     const y = state.data.yesterdayHourly[state.scrubHour] ?? state.data.yesterdaySameHour;
@@ -441,8 +536,19 @@ function renderScrubOnly(): void {
     );
   }
   if (ledgerSlot) {
+    const detailsWasOpen = ledgerSlot.querySelector('details')?.open ?? false;
     ledgerSlot.innerHTML = renderLedger(state.data, state.scrubHour, state.unit);
+    if (detailsWasOpen) {
+      const nextDetails = ledgerSlot.querySelector('details');
+      if (nextDetails) nextDetails.open = true;
+    }
   }
+}
+
+function themeLabel(theme: ThemeMode): string {
+  if (theme === 'light') return 'Light';
+  if (theme === 'dark') return 'Dark';
+  return 'Auto';
 }
 
 function render(): void {
@@ -453,12 +559,30 @@ function render(): void {
 
   app.innerHTML = `
     <header class="topbar">
-      <div class="brand">
-        <span class="brand__title">wx-delta</span>
-        <span class="brand__tag">Today vs. Yesterday</span>
+      <div class="topbar__head">
+        <div class="brand">
+          <span class="brand__title">wx-delta</span>
+          <span class="brand__tag">Today vs. Yesterday</span>
+        </div>
+
+        <div class="topbar__toggles">
+          <button
+            type="button"
+            class="icon-btn theme-btn"
+            data-action="cycle-theme"
+            aria-label="Color theme: ${themeLabel(state.theme)}. Click to switch."
+          >
+            ${themeLabel(state.theme)}
+          </button>
+
+          <div class="unit-toggle" role="group" aria-label="Temperature unit">
+            <button type="button" class="unit-btn" data-unit="imperial" aria-pressed="${state.unit === 'imperial'}">°F</button>
+            <button type="button" class="unit-btn" data-unit="metric" aria-pressed="${state.unit === 'metric'}">°C</button>
+          </div>
+        </div>
       </div>
 
-      <div class="topbar__controls">
+      <div class="topbar__search-row">
         <div class="search-wrap">
           <form id="city-search-form" class="search-form" role="search">
             <label for="city-search-input" class="visually-hidden">Search for a city</label>
@@ -481,11 +605,6 @@ function render(): void {
         <button type="button" class="icon-btn" data-action="locate" aria-label="Use current location">
           Locate
         </button>
-
-        <div class="unit-toggle" role="group" aria-label="Temperature unit">
-          <button type="button" class="unit-btn" data-unit="imperial" aria-pressed="${state.unit === 'imperial'}">°F</button>
-          <button type="button" class="unit-btn" data-unit="metric" aria-pressed="${state.unit === 'metric'}">°C</button>
-        </div>
       </div>
     </header>
 
@@ -521,11 +640,12 @@ function render(): void {
 function updateScrubFromPointer(stage: HTMLElement, clientX: number): void {
   const rect = stage.getBoundingClientRect();
   if (rect.width <= 0) return;
-  const padRatioL = 86 / 820;
-  const padRatioR = 18 / 820;
+  const geom = getRibbonGeometry(state.compact);
+  const padRatioL = geom.padL / geom.width;
+  const padRatioR = geom.padR / geom.width;
   const rel = (clientX - rect.left) / rect.width;
-  const norm = Math.max(0, Math.min(1, (rel - padRatioL) / (1 - padRatioL - padRatioR)));
-  const hr = Math.round(norm * 23);
+  const norm = Math.max(0, Math.min(0.9999, (rel - padRatioL) / (1 - padRatioL - padRatioR)));
+  const hr = Math.min(23, Math.max(0, Math.floor(norm * 24)));
   if (hr !== state.scrubHour) {
     state.scrubHour = hr;
     renderScrubOnly();
@@ -725,6 +845,14 @@ function handleGeolocate(): void {
   );
 }
 
+window.addEventListener('resize', () => {
+  const nextCompact = isCompactViewport();
+  if (nextCompact !== state.compact) {
+    state.compact = nextCompact;
+    renderScrubOnly();
+  }
+});
+
 document.addEventListener('click', (e) => {
   const target = e.target;
   if (!(target instanceof Element)) return;
@@ -765,6 +893,13 @@ document.addEventListener('click', (e) => {
       void loadWeatherFor(state.activeLocation);
     } else if (action === 'locate') {
       handleGeolocate();
+    } else if (action === 'cycle-theme') {
+      const order: ThemeMode[] = ['auto', 'light', 'dark'];
+      const next = order[(order.indexOf(state.theme) + 1) % order.length] ?? 'auto';
+      state.theme = next;
+      applyTheme(next);
+      saveState(state);
+      render();
     } else if (action === 'toggle-pin' && state.data) {
       const loc = state.data.location;
       if (isPinned(loc)) {

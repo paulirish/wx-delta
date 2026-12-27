@@ -45,9 +45,10 @@ test('fallback weather engine builds aligned 24h yesterday and today series', ()
   assert.ok(Math.abs(reconstructed - breakdown.feelsLikeC) < 0.001);
 });
 
-test('stacked ribbon SVG and readout render all 6 tracks cleanly', () => {
+test('stacked ribbon SVG and readout render all 6 tracks cleanly in desktop and compact modes', () => {
   const data = buildFallbackWeather(PRESET_LOCATIONS[0]);
-  const svg = renderStackedRibbonSvg(data, 12, 'imperial');
+  const svg = renderStackedRibbonSvg(data, 12, 'imperial', false);
+  const compactSvg = renderStackedRibbonSvg(data, 12, 'imperial', true);
   const readout = renderStackedRibbonReadout(data, 12, 'imperial');
 
   assert.match(svg, /DAYLIGHT/);
@@ -56,5 +57,7 @@ test('stacked ribbon SVG and readout render all 6 tracks cleanly', () => {
   assert.match(svg, /FEELS ±/);
   assert.match(svg, /WIND/);
   assert.match(svg, /DEW PT/);
+  assert.match(compactSvg, /viewBox="0 0 360 /);
+  assert.match(compactSvg, /DEW POINT/);
   assert.match(readout, /12 PM|NOW/);
 });
