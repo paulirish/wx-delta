@@ -12,5 +12,6 @@
     "strict": true,
     "skipLibCheck": true,
     "types": ["node"]
-  }
+  },
+  "exclude": ["dist"]
 }
