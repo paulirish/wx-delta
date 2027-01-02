@@ -30,14 +30,18 @@ test('dew point comfort bands match WeatherSpark thresholds', () => {
 test('daylight delta formatting handles positive, negative, and near-zero values', () => {
   assert.equal(formatDaylightDelta(95), '+1m 35s vs yest');
   assert.equal(formatDaylightDelta(-42), '−42s vs yest');
-  assert.equal(formatDaylightDelta(2), 'same as yesterday');
+  assert.equal(formatDaylightDelta(2), 'same as yest');
 });
 
-test('fallback weather engine builds aligned 24h yesterday and today series', () => {
+test('rolling 24h weather engine aligns next24Hourly and prev24Hourly on the exact same clock hours', () => {
   const data = buildFallbackWeather(PRESET_LOCATIONS[0]);
-  assert.equal(data.yesterdayHourly.length, 24);
-  assert.equal(data.todayHourly.length, 24);
+  assert.equal(data.prev24Hourly.length, 24);
+  assert.equal(data.next24Hourly.length, 24);
   assert.equal(data.source, 'fallback');
+
+  for (let i = 0; i < 24; i += 1) {
+    assert.equal(data.next24Hourly[i]?.hour, data.prev24Hourly[i]?.hour);
+  }
 
   const breakdown = computeFeelsLikeBreakdown(data.current, data.isDay);
   const reconstructed =
@@ -45,11 +49,12 @@ test('fallback weather engine builds aligned 24h yesterday and today series', ()
   assert.ok(Math.abs(reconstructed - breakdown.feelsLikeC) < 0.001);
 });
 
-test('stacked ribbon SVG and readout render all 6 tracks cleanly in desktop and compact modes', () => {
+test('stacked ribbon SVG and readout render rolling 24h tracks cleanly in desktop and compact modes', () => {
   const data = buildFallbackWeather(PRESET_LOCATIONS[0]);
-  const svg = renderStackedRibbonSvg(data, 12, 'imperial', false);
-  const compactSvg = renderStackedRibbonSvg(data, 12, 'imperial', true);
-  const readout = renderStackedRibbonReadout(data, 12, 'imperial');
+  const svg = renderStackedRibbonSvg(data, 0, 'imperial', false);
+  const compactSvg = renderStackedRibbonSvg(data, 4, 'imperial', true);
+  const readoutNow = renderStackedRibbonReadout(data, 0, 'imperial');
+  const readoutAhead = renderStackedRibbonReadout(data, 4, 'imperial');
 
   assert.match(svg, /DAYLIGHT/);
   assert.match(svg, /SKY \/ RAIN/);
@@ -57,7 +62,9 @@ test('stacked ribbon SVG and readout render all 6 tracks cleanly in desktop and 
   assert.match(svg, /FEELS ±/);
   assert.match(svg, /WIND/);
   assert.match(svg, /DEW PT/);
+  assert.match(svg, />Now</);
   assert.match(compactSvg, /viewBox="0 0 360 /);
   assert.match(compactSvg, /DEW POINT/);
-  assert.match(readout, /12 PM|NOW/);
+  assert.match(readoutNow, /NOW/);
+  assert.match(readoutAhead, /\+4h/);
 });

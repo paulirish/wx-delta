@@ -53,6 +53,14 @@ export interface DailyPoint {
   windDirDominant: number;
 }
 
+export interface WindowSummary {
+  tempMaxC: number;
+  tempMinC: number;
+  precipSumMm: number;
+  uvMax: number;
+  windMaxKmh: number;
+}
+
 export interface FeelsLikeBreakdown {
   airTempC: number;
   feelsLikeC: number;
@@ -81,16 +89,17 @@ export interface WeatherData {
   timezone: string;
   utcOffsetSeconds: number;
   currentTime: string;
-  currentHourIndex: number;
+  currentClockHour: number;
   isDay: boolean;
   current: HourlyPoint;
-  yesterdaySameHour: HourlyPoint;
-  yesterdayHourly: HourlyPoint[];
-  todayHourly: HourlyPoint[];
-  tomorrowHourly: HourlyPoint[];
+  prevSameHour: HourlyPoint;
+  prev24Hourly: HourlyPoint[];
+  next24Hourly: HourlyPoint[];
+  prev24Summary: WindowSummary;
+  next24Summary: WindowSummary;
   yesterdayDaily: DailyPoint;
   todayDaily: DailyPoint;
-  forecastDaily: DailyPoint[];
+  tomorrowDaily: DailyPoint;
   comparison: ComparisonMetrics;
   feelsLikeBreakdown: FeelsLikeBreakdown;
   summary: string;
@@ -249,12 +258,27 @@ export function decodeWeatherCode(code: number): WeatherCondition {
       category: 'drizzle',
     };
   }
-  if (code === 61 || code === 63 || code === 65 || code === 66 || code === 67 || code === 80 || code === 81 || code === 82) {
-    const label = code === 65 || code === 82 ? 'Heavy Rain' : code === 61 || code === 80 ? 'Light Rain' : 'Rain';
+  if (
+    code === 61 ||
+    code === 63 ||
+    code === 65 ||
+    code === 66 ||
+    code === 67 ||
+    code === 80 ||
+    code === 81 ||
+    code === 82
+  ) {
+    const label =
+      code === 65 || code === 82 ? 'Heavy Rain' : code === 61 || code === 80 ? 'Light Rain' : 'Rain';
     return { code, label, shortLabel: 'Rain', category: 'rain' };
   }
   if (code === 71 || code === 73 || code === 75 || code === 77 || code === 85 || code === 86) {
-    return { code, label: code === 75 || code === 86 ? 'Heavy Snow' : 'Snow', shortLabel: 'Snow', category: 'snow' };
+    return {
+      code,
+      label: code === 75 || code === 86 ? 'Heavy Snow' : 'Snow',
+      shortLabel: 'Snow',
+      category: 'snow',
+    };
   }
   if (code >= 95) {
     return { code, label: 'Thunderstorm', shortLabel: 'Storm', category: 'storm' };
@@ -343,15 +367,6 @@ export function formatPrecip(mm: number, unit: UnitSystem): string {
   return mm < 0.1 && mm > 0 ? '<0.1 mm' : `${mm.toFixed(1)} mm`;
 }
 
-export function formatVisibility(meters: number, unit: UnitSystem): string {
-  if (unit === 'imperial') {
-    const miles = meters / 1609.344;
-    return miles >= 10 ? `${Math.round(miles)} mi` : `${miles.toFixed(1)} mi`;
-  }
-  const km = meters / 1000;
-  return km >= 10 ? `${Math.round(km)} km` : `${km.toFixed(1)} km`;
-}
-
 export function formatCardinal(deg: number): string {
   const dirs = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
   const normalized = ((deg % 360) + 360) % 360;
@@ -421,7 +436,7 @@ export function formatDaylightDuration(seconds: number): string {
 
 export function formatDaylightDelta(deltaSec: number): string {
   const rounded = Math.round(deltaSec);
-  if (Math.abs(rounded) < 5) return 'same as yesterday';
+  if (Math.abs(rounded) < 5) return 'same as yest';
   const sign = rounded > 0 ? '+' : '−';
   const abs = Math.abs(rounded);
   const mins = Math.floor(abs / 60);
@@ -432,53 +447,58 @@ export function formatDaylightDelta(deltaSec: number): string {
   return `${sign}${mins}m ${secs}s vs yest`;
 }
 
-export function formatDayName(isoDate: string, indexFromToday: number): string {
-  if (indexFromToday === 0) return 'Today';
-  if (indexFromToday === 1) return 'Tomorrow';
-  const [y, m, d] = isoDate.split('-').map(Number);
-  if (!y || !m || !d) return isoDate;
+export function formatWeekdayShort(isoDateOrDateTime: string): string {
+  const datePart = isoDateOrDateTime.split('T')[0] ?? isoDateOrDateTime;
+  const [y, m, d] = datePart.split('-').map(Number);
+  if (!y || !m || !d) return '';
   const date = new Date(Date.UTC(y, m - 1, d));
   return new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'UTC' }).format(date);
 }
 
-export function formatShortDate(isoDate: string): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  if (!y || !m || !d) return isoDate;
-  const date = new Date(Date.UTC(y, m - 1, d));
-  return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date);
+export function summarizeWindow(points: HourlyPoint[]): WindowSummary {
+  if (points.length === 0) {
+    return { tempMaxC: 0, tempMinC: 0, precipSumMm: 0, uvMax: 0, windMaxKmh: 0 };
+  }
+  let tempMaxC = -Infinity;
+  let tempMinC = Infinity;
+  let precipSumMm = 0;
+  let uvMax = 0;
+  let windMaxKmh = 0;
+  for (const p of points) {
+    if (p.temperatureC > tempMaxC) tempMaxC = p.temperatureC;
+    if (p.temperatureC < tempMinC) tempMinC = p.temperatureC;
+    precipSumMm += p.precipMm;
+    if (p.uvIndex > uvMax) uvMax = p.uvIndex;
+    if (p.windSpeedKmh > windMaxKmh) windMaxKmh = p.windSpeedKmh;
+  }
+  return { tempMaxC, tempMinC, precipSumMm, uvMax, windMaxKmh };
 }
 
-/**
- * Decomposes the difference between air temperature and apparent ("feels like") temperature
- * into interpretable wind, humidity, and solar/radiative components.
- */
 export function computeFeelsLikeBreakdown(point: HourlyPoint, isDay: boolean): FeelsLikeBreakdown {
   const airTempC = point.temperatureC;
   const feelsLikeC = point.apparentTempC;
   const totalDeltaC = feelsLikeC - airTempC;
 
-  // Estimate convective wind cooling (scaled by wind speed and cool air)
   const windFactor = Math.max(0, point.windSpeedKmh - 4) * 0.14;
-  const rawWindEffect = airTempC < 24 ? -Math.min(8, windFactor * ((26 - airTempC) / 22)) : -Math.min(1.5, windFactor * 0.25);
+  const rawWindEffect =
+    airTempC < 24
+      ? -Math.min(8, windFactor * ((26 - airTempC) / 22))
+      : -Math.min(1.5, windFactor * 0.25);
 
-  // Estimate humidity heat index contribution (meaningful when warm & humid)
   const rawHumidityEffect =
     airTempC > 18 && point.dewPointC > 13
-      ? Math.min(8, ((point.dewPointC - 13) * 0.42) * ((airTempC - 16) / 14))
+      ? Math.min(8, (point.dewPointC - 13) * 0.42 * ((airTempC - 16) / 14))
       : 0;
 
-  // Remaining difference attributed to solar radiation / radiative cooling
   let windEffectC = rawWindEffect;
   let humidityEffectC = rawHumidityEffect;
   let radiativeEffectC = totalDeltaC - windEffectC - humidityEffectC;
 
-  // Keep radiative contribution realistic by nudging wind/humidity if total delta is tiny
   if (Math.abs(totalDeltaC) < 0.4) {
     windEffectC = 0;
     humidityEffectC = 0;
     radiativeEffectC = totalDeltaC;
   } else if (!isDay && radiativeEffectC > 0.6) {
-    // At night, solar gain doesn't exist; rebalance residual into wind/humidity
     windEffectC += radiativeEffectC;
     radiativeEffectC = 0;
   }
@@ -495,49 +515,52 @@ export function computeFeelsLikeBreakdown(point: HourlyPoint, isDay: boolean): F
 
 export function buildComparisonSummary(
   current: HourlyPoint,
-  yesterdaySameHour: HourlyPoint,
-  todayDaily: DailyPoint,
-  yesterdayDaily: DailyPoint,
+  prevSameHour: HourlyPoint,
+  next24Summary: WindowSummary,
+  prev24Summary: WindowSummary,
   comparison: ComparisonMetrics,
   unit: UnitSystem,
 ): string {
-  const tempDiffAbs = Math.abs(unit === 'imperial' ? deltaCToDeltaF(comparison.tempDeltaC) : comparison.tempDeltaC);
+  const tempDiffAbs = Math.abs(
+    unit === 'imperial' ? deltaCToDeltaF(comparison.tempDeltaC) : comparison.tempDeltaC,
+  );
   const tempPhrase =
-    tempDiffAbs < 1
-      ? 'Tracking right alongside yesterday at this hour'
-      : `${formatTempDelta(comparison.tempDeltaC, unit, 1)} ${comparison.tempDeltaC > 0 ? 'warmer' : 'cooler'} than yesterday at this hour`;
+    tempDiffAbs < 1.5
+      ? 'Tracking right alongside 24h ago'
+      : `${formatTempDelta(comparison.tempDeltaC, unit, 1)} ${comparison.tempDeltaC > 0 ? 'warmer' : 'cooler'} than 24h ago`;
 
-  const highDiffAbs = Math.abs(unit === 'imperial' ? deltaCToDeltaF(comparison.highDeltaC) : comparison.highDeltaC);
+  const highDiffAbs = Math.abs(
+    unit === 'imperial' ? deltaCToDeltaF(comparison.highDeltaC) : comparison.highDeltaC,
+  );
   const highPhrase =
-    highDiffAbs < 1
-      ? `peaking near yesterday's ${formatTemp(todayDaily.tempMaxC, unit)}`
-      : `peaking ${formatTempDelta(comparison.highDeltaC, unit, 0)} ${comparison.highDeltaC > 0 ? 'higher' : 'lower'} (${formatTemp(todayDaily.tempMaxC, unit)} vs ${formatTemp(yesterdayDaily.tempMaxC, unit)})`;
+    highDiffAbs < 1.5
+      ? `peaking near the prior 24h (${formatTemp(next24Summary.tempMaxC, unit)})`
+      : `peaking ${formatTempDelta(comparison.highDeltaC, unit, 0)} ${comparison.highDeltaC > 0 ? 'higher' : 'lower'} over the next 24h (${formatTemp(next24Summary.tempMaxC, unit)} vs ${formatTemp(prev24Summary.tempMaxC, unit)})`;
 
   const extras: string[] = [];
-  if (Math.abs(comparison.cloudDeltaPct) >= 15) {
+  if (next24Summary.precipSumMm >= 1 && prev24Summary.precipSumMm < 0.5) {
+    extras.push(`${formatPrecip(next24Summary.precipSumMm, unit)} rain ahead`);
+  } else if (prev24Summary.precipSumMm >= 1 && next24Summary.precipSumMm < 0.5) {
+    extras.push(`drying out after ${formatPrecip(prev24Summary.precipSumMm, unit)} in the past 24h`);
+  } else if (Math.abs(comparison.cloudDeltaPct) >= 15) {
     extras.push(
       comparison.cloudDeltaPct < 0
         ? `${Math.abs(Math.round(comparison.cloudDeltaPct))}% clearer skies`
         : `${Math.round(comparison.cloudDeltaPct)}% more cloud cover`,
     );
   }
-  if (Math.abs(comparison.humidityDelta) >= 8) {
-    extras.push(
-      comparison.humidityDelta < 0
-        ? `${Math.abs(Math.round(comparison.humidityDelta))}% drier air`
-        : `${Math.round(comparison.humidityDelta)}% higher humidity`,
-    );
-  }
-  const windDiff = Math.abs(unit === 'imperial' ? kmhToMph(comparison.windDeltaKmh) : comparison.windDeltaKmh);
+  const windDiff = Math.abs(
+    unit === 'imperial' ? kmhToMph(comparison.windDeltaKmh) : comparison.windDeltaKmh,
+  );
   if (windDiff >= 4 && extras.length < 2) {
     extras.push(
       comparison.windDeltaKmh > 0
-        ? `breezier (${formatSpeed(current.windSpeedKmh, unit)} vs ${formatSpeed(yesterdaySameHour.windSpeedKmh, unit)})`
+        ? `breezier (${formatSpeed(current.windSpeedKmh, unit)} vs ${formatSpeed(prevSameHour.windSpeedKmh, unit)})`
         : `calmer winds (${formatSpeed(current.windSpeedKmh, unit)})`,
     );
   }
 
-  const tail = extras.length > 0 ? ` with ${extras.join(' and ')}.` : '.';
+  const tail = extras.length > 0 ? `, with ${extras.join(' and ')}.` : '.';
   return `${tempPhrase}, ${highPhrase}${tail}`;
 }
 
@@ -572,29 +595,28 @@ export function parseForecastResponse(
     });
   }
 
-  const yesterdayHourly = allHourly.slice(0, 24);
-  const todayHourly = allHourly.slice(24, 48);
-  const tomorrowHourly = allHourly.slice(48, 72);
-
-  // Match current hour to today's 0..23 index
+  // Locate current hour in the full 72h+ array (past_days=1 => indices 0..23 are yesterday, 24..47 today, 48..71 tomorrow)
   const currentHourPrefix = `${raw.current.time.slice(0, 13)}:00`;
-  let todayIdx = todayHourly.findIndex((h) => h.time === currentHourPrefix);
-  if (todayIdx < 0) {
+  let nowAbsIdx = allHourly.findIndex((h) => h.time === currentHourPrefix);
+  if (nowAbsIdx < 24 || nowAbsIdx + 24 > allHourly.length) {
     const parsedHour = Math.floor(parseLocalHourFraction(raw.current.time));
-    todayIdx = Math.min(23, Math.max(0, parsedHour));
+    nowAbsIdx = Math.min(allHourly.length - 24, Math.max(24, 24 + parsedHour));
   }
 
-  const todayHourPoint = todayHourly[todayIdx] ?? allHourly[24] ?? allHourly[0];
-  const yesterdaySameHour = yesterdayHourly[todayIdx] ?? yesterdayHourly[0] ?? todayHourPoint;
+  const prev24Hourly = allHourly.slice(nowAbsIdx - 24, nowAbsIdx);
+  const next24Hourly = allHourly.slice(nowAbsIdx, nowAbsIdx + 24);
+
+  const nowHourPoint = next24Hourly[0] ?? allHourly[24] ?? allHourly[0];
+  const prevSameHour = prev24Hourly[0] ?? allHourly[0] ?? nowHourPoint;
 
   const current: HourlyPoint = {
     time: raw.current.time,
-    hour: todayIdx,
+    hour: nowHourPoint.hour,
     temperatureC: raw.current.temperature_2m,
     apparentTempC: raw.current.apparent_temperature,
     humidity: raw.current.relative_humidity_2m,
-    dewPointC: todayHourPoint.dewPointC,
-    precipProb: todayHourPoint.precipProb,
+    dewPointC: nowHourPoint.dewPointC,
+    precipProb: nowHourPoint.precipProb,
     precipMm: raw.current.precipitation,
     weatherCode: raw.current.weather_code,
     cloudCover: raw.current.cloud_cover,
@@ -602,8 +624,8 @@ export function parseForecastResponse(
     windSpeedKmh: raw.current.wind_speed_10m,
     windGustsKmh: raw.current.wind_gusts_10m,
     windDirectionDeg: raw.current.wind_direction_10m,
-    uvIndex: todayHourPoint.uvIndex,
-    visibilityM: todayHourPoint.visibilityM,
+    uvIndex: nowHourPoint.uvIndex,
+    visibilityM: nowHourPoint.visibilityM,
   };
 
   const dailyCount = raw.daily.time.length;
@@ -629,29 +651,32 @@ export function parseForecastResponse(
 
   const yesterdayDaily = allDaily[0];
   const todayDaily = allDaily[1] ?? allDaily[0];
-  const forecastDaily = allDaily.slice(1); // Today + next 6 days
+  const tomorrowDaily = allDaily[2] ?? todayDaily;
+
+  const prev24Summary = summarizeWindow(prev24Hourly);
+  const next24Summary = summarizeWindow(next24Hourly);
 
   const comparison: ComparisonMetrics = {
-    tempDeltaC: current.temperatureC - yesterdaySameHour.temperatureC,
-    apparentDeltaC: current.apparentTempC - yesterdaySameHour.apparentTempC,
-    humidityDelta: current.humidity - yesterdaySameHour.humidity,
-    dewPointDeltaC: current.dewPointC - yesterdaySameHour.dewPointC,
-    windDeltaKmh: current.windSpeedKmh - yesterdaySameHour.windSpeedKmh,
-    cloudDeltaPct: current.cloudCover - yesterdaySameHour.cloudCover,
-    pressureDeltaHpa: current.pressureHpa - yesterdaySameHour.pressureHpa,
-    highDeltaC: todayDaily.tempMaxC - yesterdayDaily.tempMaxC,
-    lowDeltaC: todayDaily.tempMinC - yesterdayDaily.tempMinC,
+    tempDeltaC: current.temperatureC - prevSameHour.temperatureC,
+    apparentDeltaC: current.apparentTempC - prevSameHour.apparentTempC,
+    humidityDelta: current.humidity - prevSameHour.humidity,
+    dewPointDeltaC: current.dewPointC - prevSameHour.dewPointC,
+    windDeltaKmh: current.windSpeedKmh - prevSameHour.windSpeedKmh,
+    cloudDeltaPct: current.cloudCover - prevSameHour.cloudCover,
+    pressureDeltaHpa: current.pressureHpa - prevSameHour.pressureHpa,
+    highDeltaC: next24Summary.tempMaxC - prev24Summary.tempMaxC,
+    lowDeltaC: next24Summary.tempMinC - prev24Summary.tempMinC,
     daylightDeltaSec: todayDaily.daylightSec - yesterdayDaily.daylightSec,
-    precipDeltaMm: todayDaily.precipSumMm - yesterdayDaily.precipSumMm,
+    precipDeltaMm: next24Summary.precipSumMm - prev24Summary.precipSumMm,
   };
 
   const isDay = raw.current.is_day === 1;
   const feelsLikeBreakdown = computeFeelsLikeBreakdown(current, isDay);
   const summary = buildComparisonSummary(
     current,
-    yesterdaySameHour,
-    todayDaily,
-    yesterdayDaily,
+    prevSameHour,
+    next24Summary,
+    prev24Summary,
     comparison,
     'imperial',
   );
@@ -664,16 +689,17 @@ export function parseForecastResponse(
     timezone: raw.timezone,
     utcOffsetSeconds: raw.utc_offset_seconds,
     currentTime: raw.current.time,
-    currentHourIndex: todayIdx,
+    currentClockHour: nowHourPoint.hour,
     isDay,
     current,
-    yesterdaySameHour,
-    yesterdayHourly,
-    todayHourly,
-    tomorrowHourly,
+    prevSameHour,
+    prev24Hourly,
+    next24Hourly,
+    prev24Summary,
+    next24Summary,
     yesterdayDaily,
     todayDaily,
-    forecastDaily,
+    tomorrowDaily,
     comparison,
     feelsLikeBreakdown,
     summary,
@@ -686,7 +712,7 @@ export async function fetchWeather(location: GeoLocation, signal?: AbortSignal):
     latitude: location.latitude.toFixed(4),
     longitude: location.longitude.toFixed(4),
     past_days: '1',
-    forecast_days: '7',
+    forecast_days: '3',
     timezone: 'auto',
     current: [
       'temperature_2m',
@@ -772,9 +798,6 @@ export async function searchLocations(query: string, signal?: AbortSignal): Prom
   }));
 }
 
-/**
- * Generates deterministic realistic fallback data when offline or if the API is unreachable.
- */
 export function buildFallbackWeather(location: GeoLocation): WeatherData {
   const now = new Date();
   const currentHour = now.getHours();
@@ -800,9 +823,9 @@ export function buildFallbackWeather(location: GeoLocation): WeatherData {
   const uv: number[] = [];
   const vis: number[] = [];
 
-  for (let dayOffset = -1; dayOffset <= 6; dayOffset += 1) {
+  for (let dayOffset = -1; dayOffset <= 2; dayOffset += 1) {
     const dateStr = formatDate(dayOffset);
-    const dayShift = dayOffset === -1 ? -2.4 : dayOffset === 0 ? 0 : Math.sin(dayOffset * 1.1) * 1.8;
+    const dayShift = dayOffset === -1 ? -2.4 : dayOffset === 0 ? 0 : 1.4;
     for (let h = 0; h < 24; h += 1) {
       hourlyTime.push(`${dateStr}T${pad(h)}:00`);
       const diurnal = Math.sin(((h - 9) / 24) * Math.PI * 2) * 4.5;
@@ -810,13 +833,16 @@ export function buildFallbackWeather(location: GeoLocation): WeatherData {
       const w = 12 + Math.sin((h / 24) * Math.PI * 2) * 5 + (dayOffset === -1 ? 4 : 0);
       const rh = Math.round(Math.min(92, Math.max(42, 68 - diurnal * 4 + (dayOffset === -1 ? 10 : 0))));
       const dp = t - (100 - rh) / 5;
-      const cl = dayOffset === -1 ? Math.round(58 + Math.sin(h * 0.4) * 20) : Math.round(24 + Math.cos(h * 0.35) * 18);
+      const cl =
+        dayOffset === -1
+          ? Math.round(58 + Math.sin(h * 0.4) * 20)
+          : Math.round(24 + Math.cos(h * 0.35) * 18);
       temp.push(Number(t.toFixed(1)));
       apparent.push(Number((t - w * 0.11).toFixed(1)));
       hum.push(rh);
       dew.push(Number(dp.toFixed(1)));
-      pProb.push(dayOffset === -1 ? 30 : dayOffset === 2 ? 65 : 10);
-      pMm.push(dayOffset === -1 && h >= 14 && h <= 17 ? 0.6 : dayOffset === 2 && h >= 10 && h <= 15 ? 1.4 : 0);
+      pProb.push(dayOffset === -1 ? 30 : 10);
+      pMm.push(dayOffset === -1 && h >= 14 && h <= 17 ? 0.6 : 0);
       wCode.push(cl > 65 ? 3 : cl > 30 ? 2 : 1);
       cloud.push(Math.min(100, Math.max(0, cl)));
       press.push(Number((1016 + dayOffset * 1.4 + Math.sin(h * 0.25) * 1.1).toFixed(1)));
@@ -843,14 +869,14 @@ export function buildFallbackWeather(location: GeoLocation): WeatherData {
   const dWind: number[] = [];
   const dDir: number[] = [];
 
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const offset = i - 1;
     const dateStr = formatDate(offset);
     const slice = temp.slice(i * 24, (i + 1) * 24);
     const maxT = Math.max(...slice);
     const minT = Math.min(...slice);
     dailyTime.push(dateStr);
-    dCode.push(offset === 2 ? 61 : offset === -1 ? 3 : offset === 0 ? 1 : 2);
+    dCode.push(offset === -1 ? 3 : offset === 0 ? 1 : 2);
     dMax.push(maxT);
     dMin.push(minT);
     dAppMax.push(maxT - 1);
@@ -858,9 +884,9 @@ export function buildFallbackWeather(location: GeoLocation): WeatherData {
     dSunrise.push(`${dateStr}T07:22`);
     dSunset.push(`${dateStr}T16:58`);
     dDaylight.push(34560 + offset * 38);
-    dUv.push(offset === 2 ? 3.2 : 5.1);
-    dPrecip.push(offset === 2 ? 6.4 : offset === -1 ? 1.8 : 0);
-    dProb.push(offset === 2 ? 70 : offset === -1 ? 35 : 10);
+    dUv.push(5.1);
+    dPrecip.push(offset === -1 ? 1.8 : 0);
+    dProb.push(offset === -1 ? 35 : 10);
     dWind.push(offset === -1 ? 22 : 17);
     dDir.push(300);
   }

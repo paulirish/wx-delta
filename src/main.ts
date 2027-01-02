@@ -1,4 +1,5 @@
 import {
+  formatScrubTimeLabel,
   getRibbonGeometry,
   renderStackedRibbonReadout,
   renderStackedRibbonSvg,
@@ -13,7 +14,6 @@ import {
   formatClockTime,
   formatDaylightDelta,
   formatDaylightDuration,
-  formatHourLabel,
   formatPrecip,
   formatPressure,
   formatPressureDelta,
@@ -39,7 +39,7 @@ interface AppState {
   savedLocations: GeoLocation[];
   activeLocation: GeoLocation;
   data: WeatherData | null;
-  scrubHour: number;
+  scrubIdx: number;
   loading: boolean;
   error: string | null;
   searchQuery: string;
@@ -147,13 +147,13 @@ function fmtShortHr(h: number): string {
 }
 
 function describeRainWindow(hourly: HourlyPoint[]): string {
-  const wetHours = hourly.filter((p) => p.precipMm >= 0.1).map((p) => p.hour);
-  if (wetHours.length === 0) return 'Dry all day';
-  const first = wetHours[0];
-  const last = wetHours[wetHours.length - 1];
-  if (first === undefined || last === undefined) return 'Dry all day';
-  if (first === last) return `Rain around ${fmtShortHr(first)}`;
-  return `Rain ${fmtShortHr(first)}–${fmtShortHr(last + 1)}`;
+  const wet = hourly.filter((p) => p.precipMm >= 0.1);
+  if (wet.length === 0) return 'Dry next 24h';
+  const first = wet[0];
+  const last = wet[wet.length - 1];
+  if (!first || !last) return 'Dry next 24h';
+  if (first.hour === last.hour) return `Rain around ${fmtShortHr(first.hour)}`;
+  return `Rain ${fmtShortHr(first.hour)}–${fmtShortHr(last.hour + 1)}`;
 }
 
 const initialSaved = loadSavedLocations();
@@ -167,7 +167,7 @@ const state: AppState = {
   savedLocations: initialSaved,
   activeLocation: loadActiveLocation(initialSaved),
   data: null,
-  scrubHour: 7,
+  scrubIdx: 0,
   loading: true,
   error: null,
   searchQuery: '',
@@ -195,109 +195,109 @@ function formatLocationSubtitle(loc: GeoLocation): string {
   return [loc.admin1, loc.country].filter(Boolean).join(', ');
 }
 
-function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): string {
-  const idx = Math.min(23, Math.max(0, scrubHour));
-  const t = data.todayHourly[idx] ?? data.current;
-  const y = data.yesterdayHourly[idx] ?? data.yesterdaySameHour;
-  const tDaily = data.todayDaily;
-  const yDaily = data.yesterdayDaily;
+function renderLedger(data: WeatherData, scrubIdx: number, unit: UnitSystem): string {
+  const idx = Math.min(23, Math.max(0, scrubIdx));
+  const next = data.next24Hourly[idx] ?? data.current;
+  const prev = data.prev24Hourly[idx] ?? data.prevSameHour;
+  const nSum = data.next24Summary;
+  const pSum = data.prev24Summary;
+  const timeLabel = formatScrubTimeLabel(data, idx);
 
-  const tempDeltaC = t.temperatureC - y.temperatureC;
-  const feelsDeltaC = t.apparentTempC - y.apparentTempC;
-  const dewDeltaC = t.dewPointC - y.dewPointC;
-  const windDeltaKmh = t.windSpeedKmh - y.windSpeedKmh;
-  const cloudDelta = t.cloudCover - y.cloudCover;
-  const pressDeltaHpa = t.pressureHpa - y.pressureHpa;
-  const precipDeltaMm = tDaily.precipSumMm - yDaily.precipSumMm;
-  const highDeltaC = tDaily.tempMaxC - yDaily.tempMaxC;
-  const lowDeltaC = tDaily.tempMinC - yDaily.tempMinC;
+  const tempDeltaC = next.temperatureC - prev.temperatureC;
+  const feelsDeltaC = next.apparentTempC - prev.apparentTempC;
+  const dewDeltaC = next.dewPointC - prev.dewPointC;
+  const windDeltaKmh = next.windSpeedKmh - prev.windSpeedKmh;
+  const cloudDelta = next.cloudCover - prev.cloudCover;
+  const pressDeltaHpa = next.pressureHpa - prev.pressureHpa;
+  const precipDeltaMm = nSum.precipSumMm - pSum.precipSumMm;
+  const highDeltaC = nSum.tempMaxC - pSum.tempMaxC;
+  const lowDeltaC = nSum.tempMinC - pSum.tempMinC;
 
-  const tComfort = getDewPointComfort(t.dewPointC);
-  const yComfort = getDewPointComfort(y.dewPointC);
-  const rainWindow = describeRainWindow(data.todayHourly);
+  const nComfort = getDewPointComfort(next.dewPointC);
+  const pComfort = getDewPointComfort(prev.dewPointC);
+  const rainWindow = describeRainWindow(data.next24Hourly);
 
-  // Daily summary & non-ribbon metrics (no triple repetition of current-hour ribbon stats)
-  const dailyRows = [
+  const windowRows = [
     {
-      label: 'Daily High / Low',
-      yest: `${formatTemp(yDaily.tempMaxC, unit)} / ${formatTemp(yDaily.tempMinC, unit)}`,
-      today: `${formatTemp(tDaily.tempMaxC, unit)} / ${formatTemp(tDaily.tempMinC, unit)}`,
+      label: '24h High / Low',
+      prev: `${formatTemp(pSum.tempMaxC, unit)} / ${formatTemp(pSum.tempMinC, unit)}`,
+      next: `${formatTemp(nSum.tempMaxC, unit)} / ${formatTemp(nSum.tempMinC, unit)}`,
       delta: `${formatTempDelta(highDeltaC, unit, 0)} / ${formatTempDelta(lowDeltaC, unit, 0)}`,
       tone: deltaTone(highDeltaC, 1.0),
       context: rainWindow,
     },
     {
       label: '24h Precipitation',
-      yest: formatPrecip(yDaily.precipSumMm, unit),
-      today: formatPrecip(tDaily.precipSumMm, unit),
+      prev: formatPrecip(pSum.precipSumMm, unit),
+      next: formatPrecip(nSum.precipSumMm, unit),
       delta: `${precipDeltaMm > 0.1 ? '+' : precipDeltaMm < -0.1 ? '−' : ''}${formatPrecip(Math.abs(precipDeltaMm), unit)}`,
       tone: deltaTone(precipDeltaMm, 0.5),
-      context: tDaily.precipSumMm > 0 ? rainWindow : 'No measurable precip',
+      context: nSum.precipSumMm > 0 ? rainWindow : 'No measurable precip ahead',
     },
     {
-      label: `Surface Pressure (${formatHourLabel(idx)})`,
-      yest: formatPressure(y.pressureHpa, unit),
-      today: formatPressure(t.pressureHpa, unit),
+      label: `Surface Pressure (${timeLabel})`,
+      prev: formatPressure(prev.pressureHpa, unit),
+      next: formatPressure(next.pressureHpa, unit),
       delta: formatPressureDelta(pressDeltaHpa, unit),
       tone: deltaTone(pressDeltaHpa, 2.5),
-      context: pressDeltaHpa >= 2 ? 'Rising barometer' : pressDeltaHpa <= -2 ? 'Falling barometer' : 'Steady barometer',
+      context:
+        pressDeltaHpa >= 2 ? 'Rising barometer' : pressDeltaHpa <= -2 ? 'Falling barometer' : 'Steady barometer',
     },
     {
-      label: 'Peak UV Index',
-      yest: yDaily.uvMax.toFixed(1),
-      today: `${tDaily.uvMax.toFixed(1)} (${getUvCategory(tDaily.uvMax)})`,
-      delta: `${tDaily.uvMax - yDaily.uvMax >= 0.1 ? '+' : tDaily.uvMax - yDaily.uvMax <= -0.1 ? '−' : ''}${Math.abs(tDaily.uvMax - yDaily.uvMax).toFixed(1)}`,
-      tone: deltaTone(tDaily.uvMax - yDaily.uvMax, 1.5),
-      context: `Daylight ${formatDaylightDuration(tDaily.daylightSec)} (${formatDaylightDelta(data.comparison.daylightDeltaSec)})`,
+      label: 'Peak UV (24h)',
+      prev: pSum.uvMax.toFixed(1),
+      next: `${nSum.uvMax.toFixed(1)} (${getUvCategory(nSum.uvMax)})`,
+      delta: `${nSum.uvMax - pSum.uvMax >= 0.1 ? '+' : nSum.uvMax - pSum.uvMax <= -0.1 ? '−' : ''}${Math.abs(nSum.uvMax - pSum.uvMax).toFixed(1)}`,
+      tone: deltaTone(nSum.uvMax - pSum.uvMax, 1.5),
+      context: `Daylight ${formatDaylightDuration(data.todayDaily.daylightSec)} (${formatDaylightDelta(data.comparison.daylightDeltaSec)})`,
     },
   ];
 
-  // Full scrubbed-hour comparison inside a disclosure for deeper inspection
   const hourlyRows = [
     {
-      label: `Air Temperature`,
-      yest: formatTemp(y.temperatureC, unit),
-      today: formatTemp(t.temperatureC, unit),
+      label: 'Air Temperature',
+      prev: formatTemp(prev.temperatureC, unit),
+      next: formatTemp(next.temperatureC, unit),
       delta: formatTempDelta(tempDeltaC, unit, 1),
       tone: deltaTone(tempDeltaC, 1.0),
-      context: `Feels ${formatTemp(t.apparentTempC, unit)} vs ${formatTemp(y.apparentTempC, unit)} (${formatTempDelta(feelsDeltaC, unit, 0)})`,
+      context: `Feels ${formatTemp(next.apparentTempC, unit)} vs ${formatTemp(prev.apparentTempC, unit)} (${formatTempDelta(feelsDeltaC, unit, 0)})`,
     },
     {
       label: 'Dew Point (Comfort)',
-      yest: `${formatTemp(y.dewPointC, unit)} ${yComfort.label}`,
-      today: `${formatTemp(t.dewPointC, unit)} ${tComfort.label}`,
+      prev: `${formatTemp(prev.dewPointC, unit)} ${pComfort.label}`,
+      next: `${formatTemp(next.dewPointC, unit)} ${nComfort.label}`,
       delta: formatTempDelta(dewDeltaC, unit, 0),
       tone: deltaTone(dewDeltaC, 1.0),
-      context: tComfort.rangeDescription,
+      context: nComfort.rangeDescription,
     },
     {
       label: 'Wind Speed',
-      yest: `${formatSpeed(y.windSpeedKmh, unit)} ${formatCardinal(y.windDirectionDeg)}`,
-      today: `${formatSpeed(t.windSpeedKmh, unit)} ${formatCardinal(t.windDirectionDeg)}`,
+      prev: `${formatSpeed(prev.windSpeedKmh, unit)} ${formatCardinal(prev.windDirectionDeg)}`,
+      next: `${formatSpeed(next.windSpeedKmh, unit)} ${formatCardinal(next.windDirectionDeg)}`,
       delta: formatSpeedDelta(windDeltaKmh, unit),
       tone: deltaTone(windDeltaKmh, 4),
-      context: `Gusts to ${formatSpeed(t.windGustsKmh, unit)}`,
+      context: `Gusts to ${formatSpeed(next.windGustsKmh, unit)}`,
     },
     {
       label: 'Cloud Cover',
-      yest: `${Math.round(y.cloudCover)}%`,
-      today: `${Math.round(t.cloudCover)}%`,
+      prev: `${Math.round(prev.cloudCover)}%`,
+      next: `${Math.round(next.cloudCover)}%`,
       delta: `${cloudDelta > 0.5 ? '+' : cloudDelta < -0.5 ? '−' : ''}${Math.round(Math.abs(cloudDelta))}%`,
       tone: deltaTone(cloudDelta, 15),
       context: cloudDelta <= -15 ? 'Clearer sky' : cloudDelta >= 15 ? 'Cloudier sky' : 'Similar sky cover',
     },
   ];
 
-  const breakdown = computeFeelsLikeBreakdown(t, idx >= 6 && idx <= 19);
+  const breakdown = computeFeelsLikeBreakdown(next, next.hour >= 6 && next.hour <= 19);
 
-  const renderRows = (rows: typeof dailyRows): string =>
+  const renderRows = (rows: typeof windowRows): string =>
     rows
       .map(
         (r) => `
       <tr>
         <td>${escapeHtml(r.label)}</td>
-        <td class="num muted">${escapeHtml(r.yest)}</td>
-        <td class="num"><strong>${escapeHtml(r.today)}</strong></td>
+        <td class="num muted">${escapeHtml(r.prev)}</td>
+        <td class="num"><strong>${escapeHtml(r.next)}</strong></td>
         <td class="num delta-col delta--${r.tone}">${escapeHtml(r.delta)}</td>
         <td class="muted ledger-context-col">${escapeHtml(r.context)}</td>
       </tr>`,
@@ -307,7 +307,7 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
   return `
     <div class="lower-grid">
       <section aria-labelledby="feels-heading">
-        <h2 id="feels-heading" class="section-kicker">Feels-Like Decomposition (${formatHourLabel(idx)})</h2>
+        <h2 id="feels-heading" class="section-kicker">Feels-Like Decomposition (${escapeHtml(timeLabel)})</h2>
         <div class="feels-strip tabular">
           <div class="feels-equation">
             <span class="feels-chip">Air <strong>${formatTemp(breakdown.airTempC, unit, 1)}</strong></span>
@@ -324,36 +324,36 @@ function renderLedger(data: WeatherData, scrubHour: number, unit: UnitSystem): s
       </section>
 
       <section aria-labelledby="ledger-heading">
-        <h2 id="ledger-heading" class="section-kicker">Daily Summary vs. Yesterday</h2>
+        <h2 id="ledger-heading" class="section-kicker">Next 24h vs. Previous 24h</h2>
         <div class="ledger-wrap">
           <table class="ledger-table">
-            <caption class="visually-hidden">Daily summary comparing today versus yesterday</caption>
+            <caption class="visually-hidden">Summary comparing next 24 hours versus previous 24 hours</caption>
             <thead>
               <tr>
                 <th scope="col">Metric</th>
-                <th scope="col" class="num">Yesterday</th>
-                <th scope="col" class="num">Today</th>
+                <th scope="col" class="num">Prev 24h</th>
+                <th scope="col" class="num">Next 24h</th>
                 <th scope="col" class="num">Delta</th>
                 <th scope="col" class="ledger-context-col">Context</th>
               </tr>
             </thead>
             <tbody>
-              ${renderRows(dailyRows)}
+              ${renderRows(windowRows)}
             </tbody>
           </table>
         </div>
       </section>
 
       <details class="hourly-disclosure">
-        <summary>Hourly Comparison Table (${formatHourLabel(idx)})</summary>
+        <summary>Hourly Comparison Table (${escapeHtml(timeLabel)})</summary>
         <div class="ledger-wrap">
           <table class="ledger-table">
-            <caption class="visually-hidden">Detailed hourly comparison at ${formatHourLabel(idx)}</caption>
+            <caption class="visually-hidden">Detailed hourly comparison at ${escapeHtml(timeLabel)}</caption>
             <thead>
               <tr>
                 <th scope="col">Metric</th>
-                <th scope="col" class="num">Yesterday</th>
-                <th scope="col" class="num">Today</th>
+                <th scope="col" class="num">24h Prior</th>
+                <th scope="col" class="num">Forecast</th>
                 <th scope="col" class="num">Delta</th>
                 <th scope="col" class="ledger-context-col">Context</th>
               </tr>
@@ -372,7 +372,7 @@ function renderMainSheet(): string {
   if (state.loading && !state.data) {
     return `
       <section class="instrument-sheet" aria-busy="true">
-        <p class="muted" style="margin: 0;">Fetching yesterday and today observations for ${escapeHtml(state.activeLocation.name)}…</p>
+        <p class="muted" style="margin: 0;">Fetching rolling 48-hour observations for ${escapeHtml(state.activeLocation.name)}…</p>
       </section>
     `;
   }
@@ -393,17 +393,17 @@ function renderMainSheet(): string {
   const nowDeltaC = data.comparison.tempDeltaC;
   const summaryText = buildComparisonSummary(
     data.current,
-    data.yesterdaySameHour,
-    data.todayDaily,
-    data.yesterdayDaily,
+    data.prevSameHour,
+    data.next24Summary,
+    data.prev24Summary,
     data.comparison,
     unit,
   );
   const pinned = isPinned(data.location);
   const subtitle = formatLocationSubtitle(data.location);
-  const scrubbedPoint = data.todayHourly[state.scrubHour] ?? data.current;
-  const yestPoint = data.yesterdayHourly[state.scrubHour] ?? data.yesterdaySameHour;
-  const ariaValueText = `${formatHourLabel(state.scrubHour)}: ${formatTemp(scrubbedPoint.temperatureC, unit)} today versus ${formatTemp(yestPoint.temperatureC, unit)} yesterday (${formatTempDelta(scrubbedPoint.temperatureC - yestPoint.temperatureC, unit, 1)})`;
+  const scrubbedPoint = data.next24Hourly[state.scrubIdx] ?? data.current;
+  const prevPoint = data.prev24Hourly[state.scrubIdx] ?? data.prevSameHour;
+  const ariaValueText = `${formatScrubTimeLabel(data, state.scrubIdx)}: ${formatTemp(scrubbedPoint.temperatureC, unit)} versus ${formatTemp(prevPoint.temperatureC, unit)} 24h prior (${formatTempDelta(scrubbedPoint.temperatureC - prevPoint.temperatureC, unit, 1)})`;
 
   return `
     ${state.error ? `
@@ -432,19 +432,19 @@ function renderMainSheet(): string {
           <span class="hero-temp tabular">${formatTemp(data.current.temperatureC, unit)}</span>
           <div class="hero-delta-stack">
             <span class="hero-delta delta--${deltaTone(nowDeltaC, 1.0)} tabular">
-              ${formatTempDelta(nowDeltaC, unit, 1)} vs. yesterday
+              ${formatTempDelta(nowDeltaC, unit, 1)} vs. 24h ago
             </span>
             <span class="hero-sub tabular">
-              Yesterday ${formatHourLabel(data.currentHourIndex)}: ${formatTemp(data.yesterdaySameHour.temperatureC, unit)} · Feels ${formatTemp(data.current.apparentTempC, unit)}
+              24h ago: ${formatTemp(data.prevSameHour.temperatureC, unit)} · Feels ${formatTemp(data.current.apparentTempC, unit)}
             </span>
           </div>
         </div>
         <p class="verdict-copy">${escapeHtml(summaryText)}</p>
       </div>
 
-      <section class="ribbon-section" aria-label="24-hour synchronized comparison ribbon">
+      <section class="ribbon-section" aria-label="Rolling 24-hour synchronized comparison ribbon">
         <div id="ribbon-readout-slot">
-          ${renderStackedRibbonReadout(data, state.scrubHour, unit)}
+          ${renderStackedRibbonReadout(data, state.scrubIdx, unit)}
         </div>
 
         <div
@@ -452,19 +452,19 @@ function renderMainSheet(): string {
           class="ribbon-stage"
           tabindex="0"
           role="slider"
-          aria-label="Scrub 24-hour timeline"
+          aria-label="Scrub next 24-hour timeline"
           aria-valuemin="0"
           aria-valuemax="23"
-          aria-valuenow="${state.scrubHour}"
+          aria-valuenow="${state.scrubIdx}"
           aria-valuetext="${escapeHtml(ariaValueText)}"
         >
-          ${renderStackedRibbonSvg(data, state.scrubHour, unit, state.compact)}
+          ${renderStackedRibbonSvg(data, state.scrubIdx, unit, state.compact)}
         </div>
 
         <div class="ribbon-legend">
           <div class="legend-items">
-            <span class="legend-swatch"><span class="swatch-line"></span>Today</span>
-            <span class="legend-swatch"><span class="swatch-dashed"></span>Yesterday</span>
+            <span class="legend-swatch"><span class="swatch-line"></span>Next 24h</span>
+            <span class="legend-swatch"><span class="swatch-dashed"></span>Prev 24h</span>
             <span class="legend-swatch"><span class="swatch-warm"></span>Warmer</span>
             <span class="legend-swatch"><span class="swatch-cool"></span>Cooler</span>
             <span class="legend-swatch"><span class="swatch-cloud"></span>Clouds</span>
@@ -475,7 +475,7 @@ function renderMainSheet(): string {
       </section>
 
       <div id="ledger-slot">
-        ${renderLedger(data, state.scrubHour, unit)}
+        ${renderLedger(data, state.scrubIdx, unit)}
       </div>
     </article>
   `;
@@ -509,12 +509,12 @@ function renderSearchDropdown(): string {
 
 function updateDocumentTitle(): void {
   if (!state.data) {
-    document.title = 'wx-delta — Today vs. Yesterday Weather';
+    document.title = 'wx-delta — Next 24h vs. Previous 24h';
     return;
   }
   const temp = formatTemp(state.data.current.temperatureC, state.unit);
   const delta = formatTempDelta(state.data.comparison.tempDeltaC, state.unit, 0);
-  document.title = `${state.data.location.name} ${temp} (${delta} vs yest) — wx-delta`;
+  document.title = `${state.data.location.name} ${temp} (${delta} vs 24h ago) — wx-delta`;
 }
 
 function renderScrubOnly(): void {
@@ -523,21 +523,21 @@ function renderScrubOnly(): void {
   const stage = document.getElementById('ribbon-stage');
   const ledgerSlot = document.getElementById('ledger-slot');
   if (readoutSlot) {
-    readoutSlot.innerHTML = renderStackedRibbonReadout(state.data, state.scrubHour, state.unit);
+    readoutSlot.innerHTML = renderStackedRibbonReadout(state.data, state.scrubIdx, state.unit);
   }
   if (stage) {
-    stage.innerHTML = renderStackedRibbonSvg(state.data, state.scrubHour, state.unit, state.compact);
-    stage.setAttribute('aria-valuenow', String(state.scrubHour));
-    const t = state.data.todayHourly[state.scrubHour] ?? state.data.current;
-    const y = state.data.yesterdayHourly[state.scrubHour] ?? state.data.yesterdaySameHour;
+    stage.innerHTML = renderStackedRibbonSvg(state.data, state.scrubIdx, state.unit, state.compact);
+    stage.setAttribute('aria-valuenow', String(state.scrubIdx));
+    const n = state.data.next24Hourly[state.scrubIdx] ?? state.data.current;
+    const p = state.data.prev24Hourly[state.scrubIdx] ?? state.data.prevSameHour;
     stage.setAttribute(
       'aria-valuetext',
-      `${formatHourLabel(state.scrubHour)}: ${formatTemp(t.temperatureC, state.unit)} today versus ${formatTemp(y.temperatureC, state.unit)} yesterday (${formatTempDelta(t.temperatureC - y.temperatureC, state.unit, 1)})`,
+      `${formatScrubTimeLabel(state.data, state.scrubIdx)}: ${formatTemp(n.temperatureC, state.unit)} versus ${formatTemp(p.temperatureC, state.unit)} 24h prior (${formatTempDelta(n.temperatureC - p.temperatureC, state.unit, 1)})`,
     );
   }
   if (ledgerSlot) {
     const detailsWasOpen = ledgerSlot.querySelector('details')?.open ?? false;
-    ledgerSlot.innerHTML = renderLedger(state.data, state.scrubHour, state.unit);
+    ledgerSlot.innerHTML = renderLedger(state.data, state.scrubIdx, state.unit);
     if (detailsWasOpen) {
       const nextDetails = ledgerSlot.querySelector('details');
       if (nextDetails) nextDetails.open = true;
@@ -562,7 +562,7 @@ function render(): void {
       <div class="topbar__head">
         <div class="brand">
           <span class="brand__title">wx-delta</span>
-          <span class="brand__tag">Today vs. Yesterday</span>
+          <span class="brand__tag">Next 24h vs. Prev 24h</span>
         </div>
 
         <div class="topbar__toggles">
@@ -629,8 +629,8 @@ function render(): void {
     </main>
 
     <footer class="app-footer">
-      <span>Data: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> (past 24h + today)</span>
-      <span>Solid = Today · Dashed = Yesterday</span>
+      <span>Data: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> (rolling 48h window)</span>
+      <span>Solid = Next 24h · Dashed = Previous 24h</span>
     </footer>
   `;
 
@@ -645,9 +645,9 @@ function updateScrubFromPointer(stage: HTMLElement, clientX: number): void {
   const padRatioR = geom.padR / geom.width;
   const rel = (clientX - rect.left) / rect.width;
   const norm = Math.max(0, Math.min(0.9999, (rel - padRatioL) / (1 - padRatioL - padRatioR)));
-  const hr = Math.min(23, Math.max(0, Math.floor(norm * 24)));
-  if (hr !== state.scrubHour) {
-    state.scrubHour = hr;
+  const idx = Math.min(23, Math.max(0, Math.floor(norm * 24)));
+  if (idx !== state.scrubIdx) {
+    state.scrubIdx = idx;
     renderScrubOnly();
   }
 }
@@ -666,19 +666,19 @@ function bindDynamicHandlers(): void {
     stage.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        state.scrubHour = Math.max(0, state.scrubHour - 1);
+        state.scrubIdx = Math.max(0, state.scrubIdx - 1);
         renderScrubOnly();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        state.scrubHour = Math.min(23, state.scrubHour + 1);
+        state.scrubIdx = Math.min(23, state.scrubIdx + 1);
         renderScrubOnly();
       } else if (e.key === 'Home') {
         e.preventDefault();
-        state.scrubHour = 0;
+        state.scrubIdx = 0;
         renderScrubOnly();
       } else if (e.key === 'End') {
         e.preventDefault();
-        state.scrubHour = 23;
+        state.scrubIdx = 23;
         renderScrubOnly();
       }
     });
@@ -800,12 +800,12 @@ async function loadWeatherFor(loc: GeoLocation): Promise<void> {
   try {
     const data = await fetchWeather(loc, weatherAbort.signal);
     state.data = data;
-    state.scrubHour = data.currentHourIndex;
+    state.scrubIdx = 0;
     state.loading = false;
     state.error = null;
     render();
     announce(
-      `Loaded weather for ${data.location.name}: ${formatTemp(data.current.temperatureC, state.unit)}, ${formatTempDelta(data.comparison.tempDeltaC, state.unit, 1)} compared to yesterday.`,
+      `Loaded weather for ${data.location.name}: ${formatTemp(data.current.temperatureC, state.unit)}, ${formatTempDelta(data.comparison.tempDeltaC, state.unit, 1)} compared to 24 hours ago.`,
     );
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
@@ -813,7 +813,7 @@ async function loadWeatherFor(loc: GeoLocation): Promise<void> {
     }
     const fallback = buildFallbackWeather(loc);
     state.data = fallback;
-    state.scrubHour = fallback.currentHourIndex;
+    state.scrubIdx = 0;
     state.loading = false;
     state.error = 'Live weather API unreachable — showing local sample data.';
     render();
@@ -887,7 +887,7 @@ document.addEventListener('click', (e) => {
   if (actionBtn instanceof HTMLElement) {
     const action = actionBtn.dataset.action;
     if (action === 'reset-now' && state.data) {
-      state.scrubHour = state.data.currentHourIndex;
+      state.scrubIdx = 0;
       renderScrubOnly();
     } else if (action === 'retry') {
       void loadWeatherFor(state.activeLocation);
